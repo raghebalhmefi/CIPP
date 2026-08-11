@@ -8,6 +8,7 @@ import {
   ListItemText,
   MenuItem,
   SvgIcon,
+  Typography,
 } from '@mui/material'
 import { ResourceUnavailable } from '../resource-unavailable'
 import { ResourceError } from '../resource-error'
@@ -30,6 +31,8 @@ import { useSettings } from '../../hooks/use-settings'
 import { parseCippDate } from '../../utils/parse-cipp-date'
 import { isEqual } from 'lodash' // Import lodash for deep comparison
 import { useLicenseBackfill } from '../../hooks/use-license-backfill'
+import { useTableViewMode } from '../../hooks/use-breakpoint'
+import { CippMobileCardList } from './CippMobileCardList'
 
 // Resolve dot-delimited property paths against arbitrary data objects.
 const getNestedValue = (source, path) => {
@@ -388,6 +391,8 @@ export const CippDataTable = (props) => {
     defaultSorting = [],
     isInDialog = false,
     showBulkExportAction = true,
+    viewMode: viewModeProp,
+    mobileCard,
   } = props
 
   // Create a map of column IDs to their filterType for quick lookup
@@ -419,7 +424,6 @@ export const CippDataTable = (props) => {
   const [offcanvasVisible, setOffcanvasVisible] = useState(false)
   const [offCanvasData, setOffCanvasData] = useState({})
   const [offCanvasRowIndex, setOffCanvasRowIndex] = useState(0)
-  const [filteredRows, setFilteredRows] = useState([])
   const [customComponentData, setCustomComponentData] = useState({})
   const [customComponentVisible, setCustomComponentVisible] = useState(false)
   const [actionData, setActionData] = useState({
@@ -433,6 +437,15 @@ export const CippDataTable = (props) => {
   const waitingBool = api?.url ? true : false
 
   const settings = useSettings()
+
+  // 'cards' below the md breakpoint (or when forced via settings/prop), 'table' otherwise.
+  // simple tables always resolve to 'table'.
+  const resolvedViewMode = useTableViewMode({ viewMode: viewModeProp, simple })
+  const isCardView = resolvedViewMode === 'cards'
+  // Mobile select mode: checkboxes on cards + the bottom bulk bar. Lives here so the
+  // toolbar (which renders the Select toggle) and the card list stay in sync. Picker
+  // tables (onChange) force it on — selection is their entire purpose.
+  const [mobileSelectMode, setMobileSelectMode] = useState(false)
 
   // Hook to trigger re-render when license backfill completes
   const { updateTrigger } = useLicenseBackfill()
@@ -648,7 +661,8 @@ export const CippDataTable = (props) => {
         offCanvas,
         onChange,
         maxHeightOffset,
-        settings
+        settings,
+        resolvedViewMode
       ),
     [
       simple,
@@ -657,6 +671,7 @@ export const CippDataTable = (props) => {
       hasOnChange,
       maxHeightOffset,
       settings?.tablePageSize?.value,
+      resolvedViewMode,
     ]
   )
 
@@ -733,12 +748,12 @@ export const CippDataTable = (props) => {
           }
 
           setOffCanvasData(row.original)
-          const filteredRowsArray = table?.getFilteredRowModel?.()?.rows
-          if (filteredRowsArray) {
-            const indexInFiltered = filteredRowsArray.findIndex(
+          const navigable = table?.getSortedRowModel?.()?.rows
+          if (navigable) {
+            const indexInList = navigable.findIndex(
               (r) => r.original === row.original
             )
-            setOffCanvasRowIndex(indexInFiltered >= 0 ? indexInFiltered : 0)
+            setOffCanvasRowIndex(indexInList >= 0 ? indexInList : 0)
           }
           setOffcanvasVisible(true)
         },
@@ -758,7 +773,7 @@ export const CippDataTable = (props) => {
   const renderEmptyRowsFallback = useCallback(
     ({ table }) =>
       queueMessage ? (
-        <Box sx={{ py: 4 }}>
+        <Box sx={{ py: { xs: 2, md: 4 } }}>
           <center>
             <Info /> {queueMessage}
           </center>
@@ -785,6 +800,61 @@ export const CippDataTable = (props) => {
     [sanitizedColumnVisibility, sorting, columnFilters, showSkeletons]
   )
 
+  // Single row-action dispatch used by BOTH the desktop row menu and the mobile action
+  // sheet — the two presentations must not drift.
+  // `table` is referenced via closure: it is declared below but initialized before any
+  // handler can run (the same pattern the row menu has always relied on).
+  const dispatchRowAction = useCallback(
+    (action, rowOriginal, closeMenu = () => {}) => {
+      const scopeToRowTenant = () => {
+        if (settings.currentTenant === 'AllTenants' && rowOriginal?.Tenant) {
+          settings.handleUpdate({
+            currentTenant: rowOriginal.Tenant,
+          })
+        }
+      }
+
+      if (action.noConfirm && action.customFunction) {
+        scopeToRowTenant()
+        action.customFunction(rowOriginal, action, {})
+        closeMenu()
+        return
+      }
+
+      // Handle custom component differently
+      if (typeof action.customComponent === 'function') {
+        scopeToRowTenant()
+        setCustomComponentData({ data: rowOriginal, action: action })
+        setCustomComponentVisible(true)
+        closeMenu()
+        return
+      }
+
+      // Standard dialog flow
+      setActionData({
+        data: rowOriginal,
+        action: action,
+        ready: true,
+      })
+      createDialog.handleOpen()
+      closeMenu()
+    },
+    [settings, createDialog]
+  )
+
+  // Open the extended-info offcanvas for a row, recording its position in the row model so
+  // prev/next navigation works. Shared by the row menu, the mobile action sheet, and card
+  // taps. The SORTED model is the one on screen — the filtered model is pre-sort, so a
+  // position taken from it stops matching the list the moment a column is sorted.
+  const openRowOffCanvas = useCallback((rowOriginal) => {
+    setOffCanvasData(rowOriginal)
+    const navigable = table.getSortedRowModel().rows
+    const indexInList = navigable.findIndex((r) => r.original === rowOriginal)
+    setOffCanvasRowIndex(indexInList >= 0 ? indexInList : 0)
+    setOffcanvasVisible(true)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
   // Memoize renderRowActionMenuItems to avoid re-creating on each render.
   const renderRowActionMenuItems = useMemo(() => {
     if (actions) {
@@ -801,43 +871,7 @@ export const CippDataTable = (props) => {
             <MenuItem
               sx={{ color: action.color }}
               key={`actions-list-row-${index}`}
-              onClick={() => {
-                const scopeToRowTenant = () => {
-                  if (
-                    settings.currentTenant === 'AllTenants' &&
-                    row.original?.Tenant
-                  ) {
-                    settings.handleUpdate({
-                      currentTenant: row.original.Tenant,
-                    })
-                  }
-                }
-
-                if (action.noConfirm && action.customFunction) {
-                  scopeToRowTenant()
-                  action.customFunction(row.original, action, {})
-                  closeMenu()
-                  return
-                }
-
-                // Handle custom component differently
-                if (typeof action.customComponent === 'function') {
-                  scopeToRowTenant()
-                  setCustomComponentData({ data: row.original, action: action })
-                  setCustomComponentVisible(true)
-                  closeMenu()
-                  return
-                }
-
-                // Standard dialog flow
-                setActionData({
-                  data: row.original,
-                  action: action,
-                  ready: true,
-                })
-                createDialog.handleOpen()
-                closeMenu()
-              }}
+              onClick={() => dispatchRowAction(action, row.original, closeMenu)}
               disabled={handleActionDisabled(row.original, action)}
             >
               <SvgIcon fontSize="small" sx={{ minWidth: '30px' }}>
@@ -851,14 +885,7 @@ export const CippDataTable = (props) => {
             key={`actions-list-row-more`}
             onClick={() => {
               closeMenu()
-              setOffCanvasData(row.original)
-              // Find the index of this row in the filtered rows
-              const filteredRowsArray = table.getFilteredRowModel().rows
-              const indexInFiltered = filteredRowsArray.findIndex(
-                (r) => r.original === row.original
-              )
-              setOffCanvasRowIndex(indexInFiltered >= 0 ? indexInFiltered : 0)
-              setOffcanvasVisible(true)
+              openRowOffCanvas(row.original)
             }}
           >
             <SvgIcon fontSize="small" sx={{ minWidth: '30px' }}>
@@ -875,13 +902,7 @@ export const CippDataTable = (props) => {
         <MenuItem
           onClick={() => {
             closeMenu()
-            setOffCanvasData(row.original)
-            const filteredRowsArray = table.getFilteredRowModel().rows
-            const indexInFiltered = filteredRowsArray.findIndex(
-              (r) => r.original === row.original
-            )
-            setOffCanvasRowIndex(indexInFiltered >= 0 ? indexInFiltered : 0)
-            setOffcanvasVisible(true)
+            openRowOffCanvas(row.original)
           }}
         >
           <ListItemIcon>
@@ -896,9 +917,9 @@ export const CippDataTable = (props) => {
   }, [
     actions,
     offCanvas,
-    settings.currentTenant,
+    dispatchRowAction,
+    openRowOffCanvas,
     handleActionDisabled,
-    createDialog,
   ])
 
   // Stable renderTopToolbar — memoized so MaterialReactTable doesn't re-create the toolbar
@@ -917,7 +938,7 @@ export const CippDataTable = (props) => {
               columnVisibility={columnVisibility}
               getRequestData={getRequestData}
               usedColumns={usedColumns}
-              usedData={memoizedData ?? []}
+              usedData={memoizedData ?? EMPTY_ARRAY}
               title={title}
               actions={actions}
               exportEnabled={exportEnabled}
@@ -977,7 +998,7 @@ export const CippDataTable = (props) => {
       columnVisibility: sanitizedColumnVisibility,
     },
     columns: usedColumns,
-    data: memoizedData ?? [],
+    data: memoizedData ?? EMPTY_ARRAY,
     state: tableState,
     onSortingChange: handleSortingChange,
     onColumnFiltersChange: setColumnFilters,
@@ -994,9 +1015,80 @@ export const CippDataTable = (props) => {
     renderColumnFilterModeMenuItems: renderColumnFilterModeMenuItemsFn,
   })
 
+  // A card shows at most a title, subtitle, three chips and three detail rows, so the rest
+  // of the row has to live in the drawer. On a page with no offCanvas that means every
+  // column the user has chosen to show; on a page that configured one, its curated fields
+  // come first and the remaining visible columns are appended rather than dropped — on
+  // desktop those columns are still on screen in the table, on mobile they are not.
+  const cardInfoFields = useMemo(() => {
+    if (!isCardView) return undefined
+    const visible = table
+      .getVisibleLeafColumns()
+      .map((column) => column.id)
+      .filter((id) => !id.startsWith('mrt-'))
+    const curated = offCanvas?.extendedInfoFields
+    if (!curated?.length) return visible
+    // Curated order wins; dedupe case-insensitively across both lists, and within the
+    // curated list itself, so a field can't be shown twice.
+    const seen = new Set()
+    return [...curated, ...visible].filter((id) => {
+      if (typeof id !== 'string') return false
+      const key = id.toLowerCase()
+      if (seen.has(key)) return false
+      seen.add(key)
+      return true
+    })
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [offCanvas, isCardView, table, columnVisibility, usedColumns])
+
+  // Applied after the {...offCanvas} spread below, which carries the page's own
+  // extendedInfoFields and would otherwise overwrite the merged list. Card view renders
+  // them the way the table cells do, since the appended entries are columns.
+  const cardInfoOverride =
+    isCardView && cardInfoFields?.length
+      ? { extendedInfoFields: cardInfoFields, richFormatting: true }
+      : {}
+
+  // The rows the drawer's Prev/Next walks, in the order they are on screen. Read live from
+  // the table on every render: this used to be mirrored into state by an effect keyed on
+  // filters and sorting, so the copy was taken once at mount — before the rows had arrived
+  // — and every table that loads its data asynchronously reported nothing to navigate.
+  const navigationRows = table.getSortedRowModel().rows
+  // Prefer the position of the row actually on show, so sorting or filtering while the
+  // drawer is open carries the counter with it. The stored index covers the case where the
+  // row has left the list entirely — a background refetch replaces every object, so
+  // identity alone would strand the position — and is clamped so a list that shrank under
+  // it can't report "6 of 2".
+  const derivedRowIndex = offcanvasVisible
+    ? navigationRows.findIndex((row) => row.original === offCanvasData)
+    : -1
+  const currentRowIndex =
+    derivedRowIndex >= 0
+      ? derivedRowIndex
+      : Math.min(offCanvasRowIndex, Math.max(navigationRows.length - 1, 0))
+
   // Remove the useEffect that was resetting filters on table changes
   // The initial filter application is now handled by the columnFilters state
   // and the useEffect above that only triggers on actual filter prop changes
+
+  // Exiting mobile select mode clears the selection — "Done" means done.
+  const handleMobileSelectModeChange = useCallback(
+    (on) => {
+      setMobileSelectMode(on)
+      if (!on) {
+        table.toggleAllRowsSelected(false)
+      }
+    },
+    [table]
+  )
+
+  // Empty-state "Clear filters" in the card list. The full reset (graph filters,
+  // persisted slots) lives in the toolbar's filter sheet; this only clears what makes
+  // the current list empty.
+  const handleClearAllFilters = useCallback(() => {
+    table.resetGlobalFilter()
+    table.resetColumnFilters()
+  }, [table])
 
   useEffect(() => {
     if (onChange && table.getSelectedRowModel().rows) {
@@ -1005,28 +1097,103 @@ export const CippDataTable = (props) => {
   }, [table.getSelectedRowModel().rows])
 
   useEffect(() => {
-    // Update filtered rows whenever table filtering/sorting changes
-    if (table && table.getFilteredRowModel) {
-      const rows = table.getFilteredRowModel().rows
-      setFilteredRows(rows.map((row) => row.original))
-    }
-  }, [
-    table,
-    table.getState().columnFilters,
-    table.getState().globalFilter,
-    table.getState().sorting,
-  ])
-
-  useEffect(() => {
     //check if the simplecolumns are an array,
     if (Array.isArray(simpleColumns) && simpleColumns.length > 0) {
       setConfiguredSimpleColumns(simpleColumns)
     }
   }, [simpleColumns])
 
+  const selectModeActive = hasOnChange ? true : mobileSelectMode
+
   return (
     <>
-      {noCard ? (
+      {isCardView ? (
+        <Box data-testid="cipp-card-view">
+          {!hideTitle && (
+            <Box
+              sx={{
+                px: 1,
+                pt: 1,
+                pb: 0.5,
+                display: 'flex',
+                alignItems: 'baseline',
+                gap: 1,
+                minWidth: 0,
+              }}
+            >
+              <Typography variant="h6" noWrap sx={{ minWidth: 0 }}>
+                {title}
+              </Typography>
+              {Array.isArray(usedData) && !showSkeletons && (
+                <Typography
+                  variant="caption"
+                  color="text.secondary"
+                  sx={{ flexShrink: 0 }}
+                >
+                  {table.getFilteredRowModel().rows.length} results
+                </Typography>
+              )}
+            </Box>
+          )}
+          {!Array.isArray(usedData) && usedData ? (
+            <ResourceUnavailable message={incorrectDataMessage} />
+          ) : (
+            <>
+              <CIPPTableToptoolbar
+                table={table}
+                api={api}
+                queryKey={queryKey}
+                simpleColumns={simpleColumns}
+                data={data}
+                columnVisibility={columnVisibility}
+                getRequestData={getRequestData}
+                usedColumns={usedColumns}
+                usedData={memoizedData ?? EMPTY_ARRAY}
+                title={title}
+                actions={actions}
+                exportEnabled={exportEnabled}
+                refreshFunction={refreshFunction}
+                setColumnVisibility={setColumnVisibility}
+                filters={filters}
+                queryKeys={queryKey ? queryKey : title}
+                graphFilterData={graphFilterData}
+                setGraphFilterData={setGraphFilterData}
+                setConfiguredSimpleColumns={setConfiguredSimpleColumns}
+                queueMetadata={getRequestData.data?.pages?.[0]?.Metadata}
+                isInDialog={isInDialog}
+                showBulkExportAction={showBulkExportAction}
+                viewMode="cards"
+                selectMode={selectModeActive}
+                onSelectModeChange={
+                  hasOnChange ? undefined : handleMobileSelectModeChange
+                }
+                selectModeLocked={hasOnChange}
+              />
+              <CippMobileCardList
+                table={table}
+                actions={actions}
+                hasOffCanvas={!!offCanvas || Boolean(cardInfoFields?.length)}
+                onRowAction={dispatchRowAction}
+                onMoreInfo={openRowOffCanvas}
+                isActionDisabled={handleActionDisabled}
+                selectMode={selectModeActive}
+                cardButton={cardButton}
+                mobileCard={mobileCard}
+                fixedChrome={!isInDialog && !noCard}
+                onClearFilters={handleClearAllFilters}
+                isStreaming={getRequestData.isFetching && !showSkeletons}
+                queueMessage={queueMessage}
+              />
+            </>
+          )}
+          {getRequestData.isError && !getRequestData.isFetchNextPageError && (
+            <ResourceError
+              onReload={() => getRequestData.refetch()}
+              message={`Error Loading data:  ${getCippError(getRequestData.error)}`}
+            />
+          )}
+        </Box>
+      ) : noCard ? (
         <Scrollbar>
           {!Array.isArray(usedData) && usedData ? (
             <ResourceUnavailable message={incorrectDataMessage} />
@@ -1091,29 +1258,32 @@ export const CippDataTable = (props) => {
         title={offCanvasData?.Name || offCanvas?.title || 'Extended Info'}
         children={
           offCanvas?.children
-            ? (row) => offCanvas.children(row, offCanvasRowIndex)
+            ? (row) => offCanvas.children(row, currentRowIndex)
             : undefined
         }
         customComponent={offCanvas?.customComponent}
         onNavigateUp={() => {
-          const newIndex = offCanvasRowIndex - 1
-          if (newIndex >= 0 && filteredRows && filteredRows[newIndex]) {
+          const newIndex = currentRowIndex - 1
+          if (newIndex >= 0 && navigationRows[newIndex]) {
             setOffCanvasRowIndex(newIndex)
-            setOffCanvasData(filteredRows[newIndex])
+            setOffCanvasData(navigationRows[newIndex].original)
           }
         }}
         onNavigateDown={() => {
-          const newIndex = offCanvasRowIndex + 1
-          if (filteredRows && newIndex < filteredRows.length) {
+          const newIndex = currentRowIndex + 1
+          if (navigationRows[newIndex]) {
             setOffCanvasRowIndex(newIndex)
-            setOffCanvasData(filteredRows[newIndex])
+            setOffCanvasData(navigationRows[newIndex].original)
           }
         }}
-        canNavigateUp={offCanvasRowIndex > 0}
-        canNavigateDown={
-          filteredRows && offCanvasRowIndex < filteredRows.length - 1
-        }
+        canNavigateUp={currentRowIndex > 0}
+        canNavigateDown={currentRowIndex < navigationRows.length - 1}
+        navigationPosition={{
+          index: currentRowIndex + 1,
+          total: navigationRows.length,
+        }}
         {...offCanvas}
+        {...cardInfoOverride}
       />
       {/* Render custom component */}
       {customComponentVisible &&

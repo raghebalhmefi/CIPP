@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useState, useRef } from 'react'
 import { usePathname } from 'next/navigation'
-import { Box, Container, Divider, Stack, useMediaQuery } from '@mui/material'
+import { Box, Container, Divider, Stack } from '@mui/material'
 import { styled } from '@mui/material/styles'
+import { useIsMobileLayout } from '../hooks/use-breakpoint'
 import { useSettings } from '../hooks/use-settings'
 import { Footer } from './footer'
 import { MobileNav } from './mobile-nav'
@@ -22,7 +23,7 @@ import { CippMaintenanceBanner } from '../components/CippComponents/CippMaintena
 
 import {
   BANNER_HEIGHT_VAR,
-  SIDE_NAV_PINNED_WIDTH,
+  SIDE_NAV_COLLAPSED_WIDTH,
   SIDE_NAV_WIDTH,
   TOP_NAV_HEIGHT,
 } from './constants'
@@ -56,6 +57,9 @@ const useMobileNav = () => {
   }
 }
 
+// No breakpoint paddingLeft here: the side-nav offset is applied once, via the inline
+// `sx` on the rendered LayoutRoot (it depends on pinNav). A second static rule at lg+
+// used to fight that dynamic one over the same property.
 const LayoutRoot = styled('div')(({ theme }) => ({
   backgroundColor: theme.palette.background.default,
   display: 'flex',
@@ -64,9 +68,6 @@ const LayoutRoot = styled('div')(({ theme }) => ({
   height: '100vh',
   overflow: 'hidden',
   paddingTop: `calc(${TOP_NAV_HEIGHT}px + ${BANNER_HEIGHT_VAR})`,
-  [theme.breakpoints.up('lg')]: {
-    paddingLeft: SIDE_NAV_WIDTH,
-  },
 }))
 
 const LayoutContainer = styled('div')({
@@ -82,7 +83,8 @@ export const Layout = (props) => {
   // showBreadcrumb: the error routes opt out — there is no trail to a page that
   // doesn't exist or just crashed, and the bookmark button lives in there too.
   const { children, allTenantsSupport = true, showBreadcrumb = true } = props
-  const mdDown = useMediaQuery((theme) => theme.breakpoints.down('md'))
+  // one gate for the swap: drawer, the hamburger that opens it (top-nav), the gutter below
+  const navCollapsed = useIsMobileLayout()
   const settings = useSettings()
   const mobileNav = useMobileNav()
   const [fetchingVisible, setFetchingVisible] = useState([])
@@ -203,7 +205,9 @@ export const Layout = (props) => {
     })
   }, [settings])
 
-  const offset = settings.pinNav ? SIDE_NAV_WIDTH : SIDE_NAV_PINNED_WIDTH
+  // Unpinned content offset must match the collapsed drawer's real width — the old 50px
+  // constant left 23px of content underneath the 73px rail.
+  const offset = settings.pinNav ? SIDE_NAV_WIDTH : SIDE_NAV_COLLAPSED_WIDTH
 
   const userSettingsAPI = ApiGetCall({
     url: '/api/ListUserSettings',
@@ -306,16 +310,22 @@ export const Layout = (props) => {
       {hideSidebar === false && (
         <>
           <TopNav onNavOpen={mobileNav.handleOpen} openNav={mobileNav.open} />
-          {mdDown && (
-            <MobileNav items={menuItems} onClose={mobileNav.handleClose} open={mobileNav.open} />
+          {navCollapsed && (
+            <MobileNav
+              items={menuItems}
+              onClose={mobileNav.handleClose}
+              onOpen={mobileNav.handleOpen}
+              open={mobileNav.open}
+            />
           )}
-          {!mdDown && <SideNav items={menuItems} onPin={handleNavPin} pinned={!!settings.pinNav} />}
+          {!navCollapsed && <SideNav items={menuItems} onPin={handleNavPin} pinned={!!settings.pinNav} />}
         </>
       )}
       <LayoutRoot
         sx={{
+          // same gate as the side nav above, padding for chrome that isn't there is a dead gutter
           pl: {
-            md: (hideSidebar ? '0' : offset) + 'px',
+            lg: (hideSidebar ? '0' : offset) + 'px',
           },
         }}
       >
@@ -331,7 +341,7 @@ export const Layout = (props) => {
               <Container maxWidth={false}>
                 <CippBreadcrumbNav mode="hierarchical" />
                 <Grid container spacing={3}>
-                  <Grid size={6}>
+                  <Grid size={{ xs: 12, sm: 6 }}>
                     <CippImageCard
                       title="Not supported"
                       imageUrl="/assets/illustrations/undraw_website_ij0l.svg"
@@ -347,10 +357,12 @@ export const Layout = (props) => {
             <Stack>
               {showBreadcrumb && (
                 <>
-                  <Box sx={{ mx: 3, mt: 3 }}>
+                  {/* Breadcrumbs sit directly under the fixed top nav — a slim rail, not a
+                      spaced section. The old mt:3 left a 24px dead band on every page. */}
+                  <Box sx={{ mx: { xs: 2, md: 3 }, mt: { xs: 0.75, md: 1.25 } }}>
                     <CippBreadcrumbNav mode="hierarchical" />
                   </Box>
-                  <Divider sx={{ mb: 2 }} />
+                  <Divider sx={{ mb: { xs: 1, md: 1.5 } }} />
                 </>
               )}
               {children}
